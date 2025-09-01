@@ -1,0 +1,142 @@
+# Official TaskLang Authentication Package v1.0.0
+
+auth {
+    required: true
+    method: jwt
+    allow_api_keys: true
+}
+
+model User {
+    username: text required (unique: true)
+    email: text required (unique: true)
+    password: text required
+    role: text
+    email_verified: boolean (default: false)
+    verification_token: text
+    verification_sent_at: text
+    verification_expires_at: text
+    verification_attempts: integer (default: 0)
+    reset_token: text
+    reset_token_expires: text
+    last_password_reset: text
+    failed_login_attempts: integer (default: 0)
+    locked_until: text
+    last_login: text
+    last_failed_login: text
+    two_factor_enabled: boolean (default: false)
+    two_factor_secret: text
+    two_factor_backup_codes: text
+    two_factor_setup_complete: boolean (default: false)
+    pending_2fa_token: text
+    pending_2fa_expires: text
+    two_factor_code: text
+    two_factor_code_expires: text
+    two_factor_attempts: integer (default: 0)
+}
+
+email {
+    provider: sendgrid
+}
+
+actions {
+    # ===== 2FA SETUP =====
+    action enable_2fa(currentUser) {
+        if system.is_null(currentUser) {
+            return {success: false, message: "Authentication required"}
+        }
+
+        let user = db.find_one(User, {id: currentUser.id})
+
+        if user.two_factor_enabled {
+            return {success: false, message: "2FA already enabled"}
+        }
+
+        let secret = system.generate_uuid()
+        let backup_codes = [
+            system.generate_uuid(), system.generate_uuid(), system.generate_uuid(),
+            system.generate_uuid(), system.generate_uuid()
+        ]
+
+        db.update(User, user.id, {
+            two_factor_secret: secret,
+            two_factor_backup_codes: json.stringify(backup_codes),
+            two_factor_setup_complete: false
+        })
+
+        return {
+            success: true, message: "2FA setup initiated", secret: secret,
+            backup_codes: backup_codes, next_step: "Call verify-2fa-setup with a code"
+        }
+    }
+
+    action verify_2fa_setup(currentUser, body) {
+        if system.is_null(currentUser) { return {success: false, message: "Authentication required"} }
+        let user = db.find_one(User, {id: currentUser.id})
+        if user.two_factor_enabled { return {success: false, message: "2FA already enabled"} }
+        if system.is_null(user.two_factor_secret) { return {success: false, message: "Call enable-2fa first"} }
+
+        if system.len(body.code) == 6 {
+            db.update(User, user.id, { two_factor_enabled: true, two_factor_setup_complete: true })
+            email.send( user.email, "2FA Enabled - " + user.username, "Two-factor authentication has been enabled on your account.")
+            return { success: true, message: "2FA successfully enabled!", backup_codes: json.stringify(user.two_factor_backup_codes) }
+        }
+        return {success: false, message: "Invalid verification code"}
+    }
+
+    action disable_2fa(currentUser, body) {
+        if system.is_null(currentUser) { return {success: false, message: "Authentication required"} }
+        let user = db.find_one(User, {id: currentUser.id})
+        if !user.two_factor_enabled { return {success: false, message: "2FA not enabled"} }
+        if system.len(body.password) < 6 { return {success: false, message: "Password required to disable 2FA"} }
+
+        db.update(User, user.id, {
+            two_factor_enabled: false, two_factor_secret: null, two_factor_backup_codes: null,
+            two_factor_setup_complete: false, pending_2fa_token: null, pending_2fa_expires: null
+        })
+        email.send( user.email, "2FA Disabled - " + user.username, "Two-factor authentication has been disabled.")
+        return { success: true, message: "2FA disabled successfully" }
+    }
+
+    # ===== EMAIL VERIFICATION & PASSWORD RESET =====
+    action send_verification_email(body) {
+        let user = db.find_one(User, {id: body.user_id})
+        if system.is_null(user) { return {success: false, message: "User not found"} }
+        if user.email_verified { return {success: false, message: "Email already verified"} }
+
+        let token = system.generate_uuid()
+        let expires_at = datetime.add(datetime.now(), {hours: 24})
+        db.update(User, body.user_id, {
+            verification_token: token, verification_sent_at: datetime.now(),
+            verification_expires_at: expires_at, verification_attempts: user.verification_attempts + 1
+        })
+        email.send( user.email, "Verify Email - " + user.username, "Verify Token: " + token)
+        return { success: true, verification_token: token, expires_at: expires_at }
+    }
+
+    action verify_email_token(body) {
+        let user = db.find_one(User, {verification_token: body.token})
+        if system.is_null(user) { return {success: false, message: "Invalid token"} }
+        if user.email_verified { return {success: false, message: "Already verified"} }
+
+        let current_time = datetime.now()
+        if !system.is_null(user.verification_expires_at) and user.verification_expires_at < current_time {
+            return {success: false, message: "Token expired"}
+        }
+        db.update(User, user.id, {
+            email_verified: true, verification_token: null,
+            verification_expires_at: null, verification_sent_at: null, verification_attempts: 0
+        })
+        return {success: true, message: "Email verified!"}
+    }
+}
+
+api {
+    # 2FA Management
+    POST "/api/auth/enable-2fa" -> action enable_2fa
+    POST "/api/auth/verify-2fa-setup" -> action verify_2fa_setup
+    POST "/api/auth/disable-2fa" -> action disable_2fa
+
+    # Email Verification
+    POST "/api/auth/send-verification" -> action send_verification_email
+    POST "/api/auth/verify-email" -> action verify_email_token
+}

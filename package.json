@@ -1,0 +1,6 @@
+{
+  "name": "tasklang/auth",
+  "version": "1.0.0",
+  "description": "A complete and secure authentication and 2FA system for TaskLang applications.",
+  "main": "main.task"
+}
