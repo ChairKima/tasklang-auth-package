@@ -38,6 +38,20 @@ email {
     provider: sendgrid
 }
 
+permissions {
+    # A user can see their own full record.
+    allow User to "read" User {
+        fields: ["*"],
+        where: currentUser.id == user.id
+    }
+
+    # Any authenticated user can see the public profile of other users.
+    allow User to "read" User {
+        fields: ["id", "username"]
+    }
+}
+
+
 actions {
     # ===== 2FA SETUP =====
     action enable_2fa(currentUser) {
