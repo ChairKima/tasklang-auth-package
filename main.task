@@ -53,94 +53,148 @@ permissions {
 
 
 actions {
-    # ===== 2FA SETUP =====
-    action enable_2fa(currentUser) {
-        if system.is_null(currentUser) {
-            return {success: false, message: "Authentication required"}
-        }
-
-        let user = db.find_one(User, {id: currentUser.id})
-
-        if user.two_factor_enabled {
-            return {success: false, message: "2FA already enabled"}
-        }
-
-        let secret = system.generate_uuid()
-        let backup_codes = [
-            system.generate_uuid(), system.generate_uuid(), system.generate_uuid(),
-            system.generate_uuid(), system.generate_uuid()
-        ]
-
-        db.update(User, user.id, {
-            two_factor_secret: secret,
-            two_factor_backup_codes: json.stringify(backup_codes),
-            two_factor_setup_complete: false
-        })
-
-        return {
-            success: true, message: "2FA setup initiated", secret: secret,
-            backup_codes: backup_codes, next_step: "Call verify-2fa-setup with a code"
-        }
-    }
-
-    action verify_2fa_setup(currentUser, body) {
-        if system.is_null(currentUser) { return {success: false, message: "Authentication required"} }
-        let user = db.find_one(User, {id: currentUser.id})
-        if user.two_factor_enabled { return {success: false, message: "2FA already enabled"} }
-        if system.is_null(user.two_factor_secret) { return {success: false, message: "Call enable-2fa first"} }
-
-        if system.len(body.code) == 6 {
-            db.update(User, user.id, { two_factor_enabled: true, two_factor_setup_complete: true })
-            email.send( user.email, "2FA Enabled - " + user.username, "Two-factor authentication has been enabled on your account.")
-            return { success: true, message: "2FA successfully enabled!", backup_codes: json.stringify(user.two_factor_backup_codes) }
-        }
-        return {success: false, message: "Invalid verification code"}
-    }
-
+    # ===================================================
+    # 2FA SETUP (Now sourced from secure Python logic)
+    # ===================================================
+    action enable_2fa(currentUser)
+        source: "logic/otp_utils.py:enable_2fa_flow"
+    
+    action verify_2fa_setup(currentUser, body)
+        source: "logic/otp_utils.py:verify_2fa_flow"
+    
     action disable_2fa(currentUser, body) {
         if system.is_null(currentUser) { return {success: false, message: "Authentication required"} }
         let user = db.find_one(User, {id: currentUser.id})
         if !user.two_factor_enabled { return {success: false, message: "2FA not enabled"} }
         if system.len(body.password) < 6 { return {success: false, message: "Password required to disable 2FA"} }
-
+        
         db.update(User, user.id, {
             two_factor_enabled: false, two_factor_secret: null, two_factor_backup_codes: null,
             two_factor_setup_complete: false, pending_2fa_token: null, pending_2fa_expires: null
         })
-        email.send( user.email, "2FA Disabled - " + user.username, "Two-factor authentication has been disabled.")
+        let app_name = config.get("appName", "Your App")
+        email.send( user.email, "2FA Disabled - " + app_name, "Two-factor authentication has been disabled on your account.")
         return { success: true, message: "2FA disabled successfully" }
     }
 
-    # ===== EMAIL VERIFICATION & PASSWORD RESET =====
+    # ===================================================
+    # 2FA LOGIN FLOW (From your original design)
+    # ===================================================
+    action initiate_2fa_login(body) {
+        let user = db.find_one(User, {username: body.username})
+        if system.is_null(user) { return {success: false, message: "Invalid credentials"} }
+        if !user.two_factor_enabled { return {success: false, message: "2FA not enabled for this user"} }
+        
+        let pending_token = system.generate_uuid()
+        let expires_at = datetime.add(datetime.now(), {minutes: 10})
+        let code = system.substring(system.generate_uuid(), 0, 6)
+        let code_expires = datetime.add(datetime.now(), {minutes: 5})
+        
+        db.update(User, user.id, {
+            pending_2fa_token: pending_token, pending_2fa_expires: expires_at,
+            two_factor_code: code, two_factor_code_expires: code_expires, two_factor_attempts: 0
+        })
+        
+        let app_name = config.get("appName", "Your App")
+        email.send( user.email, "2FA Login Code - " + app_name, "Your two-factor authentication code is: " + code)
+        return { success: true, message: "2FA code sent", pending_token: pending_token, code_for_testing: code }
+    }
+    
+    action verify_2fa_login(body) {
+        let user = db.find_one(User, {pending_2fa_token: body.pending_token})
+        if system.is_null(user) { return {success: false, message: "Invalid or expired 2FA session"} }
+        
+        let current_time = datetime.now()
+        if user.pending_2fa_expires < current_time { return {success: false, message: "2FA session expired"} }
+        if user.two_factor_code_expires < current_time { return {success: false, message: "2FA code expired"} }
+        if user.two_factor_attempts >= 3 {
+            db.update(User, user.id, { pending_2fa_token: null, pending_2fa_expires: null, two_factor_code: null, two_factor_code_expires: null })
+            return {success: false, message: "Too many failed attempts. Please start over."}
+        }
+        
+        if body.code == user.two_factor_code {
+            db.update(User, user.id, { pending_2fa_token: null, pending_2fa_expires: null, two_factor_code: null, two_factor_code_expires: null, two_factor_attempts: 0, last_login: current_time })
+            return { success: true, message: "2FA verification successful!", user: { id: user.id, username: user.username, email: user.email } }
+        } else {
+            db.update(User, user.id, { two_factor_attempts: user.two_factor_attempts + 1 })
+            return { success: false, message: "Invalid 2FA code", attempts_remaining: 3 - (user.two_factor_attempts + 1) }
+        }
+    }
+
+    # ===================================================
+    # EMAIL VERIFICATION (From your original design)
+    # ===================================================
     action send_verification_email(body) {
         let user = db.find_one(User, {id: body.user_id})
         if system.is_null(user) { return {success: false, message: "User not found"} }
         if user.email_verified { return {success: false, message: "Email already verified"} }
-
+        
         let token = system.generate_uuid()
-        let expires_at = datetime.add(datetime.now(), {hours: 24})
+        let expiration_hours = config.get("verificationTokenExpiresHours", 24)
+        let expires_at = datetime.add(datetime.now(), {hours: expiration_hours})
+
         db.update(User, body.user_id, {
             verification_token: token, verification_sent_at: datetime.now(),
             verification_expires_at: expires_at, verification_attempts: user.verification_attempts + 1
         })
-        email.send( user.email, "Verify Email - " + user.username, "Verify Token: " + token)
-        return { success: true, verification_token: token, expires_at: expires_at }
+        
+        let app_name = config.get("appName", "Your App")
+        email.send(user.email, "Verify Your Email for " + app_name, "Your verification token is: " + token)
+        return { success: true, message: "Verification email sent.", verification_token: token, expires_at: expires_at }
     }
-
+    
     action verify_email_token(body) {
         let user = db.find_one(User, {verification_token: body.token})
         if system.is_null(user) { return {success: false, message: "Invalid token"} }
         if user.email_verified { return {success: false, message: "Already verified"} }
-
+        
         let current_time = datetime.now()
         if !system.is_null(user.verification_expires_at) and user.verification_expires_at < current_time {
             return {success: false, message: "Token expired"}
         }
+
         db.update(User, user.id, {
             email_verified: true, verification_token: null,
             verification_expires_at: null, verification_sent_at: null, verification_attempts: 0
         })
         return {success: true, message: "Email verified!"}
+    }
+
+    # ===================================================
+    # PASSWORD RESET (From your original design)
+    # ===================================================
+    action request_password_reset(body) {
+        let user = db.find_one(User, {email: body.email})
+        if system.is_null(user) {
+            # Security: Don't reveal if an email exists or not
+            return {success: true, message: "If an account with that email exists, a reset link has been sent."}
+        }
+        
+        let reset_token = system.generate_uuid()
+        let expiration_hours = config.get("passwordResetTokenExpiresHours", 1)
+        let expires_at = datetime.add(datetime.now(), {hours: expiration_hours})
+        
+        db.update(User, user.id, { reset_token: reset_token, reset_token_expires: expires_at })
+        
+        let app_name = config.get("appName", "Your App")
+        email.send(user.email, "Password Reset Request for " + app_name, "Your password reset token is: " + reset_token)
+        return { success: true, message: "If an account with that email exists, a reset link has been sent.", reset_token_for_testing: reset_token }
+    }
+    
+    action reset_password_with_token(body) {
+        let user = db.find_one(User, {reset_token: body.token})
+        if system.is_null(user) { return {success: false, message: "Invalid or expired token"} }
+        
+        let current_time = datetime.now()
+        if user.reset_token_expires < current_time { return {success: false, message: "Token expired"} }
+        
+        # In a real app, you would hash the password here. The runtime handles it automatically on update.
+        db.update(User, user.id, {
+            password: body.new_password, reset_token: null, reset_token_expires: null,
+            last_password_reset: current_time
+        })
+        
+        return {success: true, message: "Password has been reset successfully."}
     }
 }
 
